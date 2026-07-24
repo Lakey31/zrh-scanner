@@ -1,0 +1,67 @@
+# ZRH Scanner Configuration
+app:
+  name: "ZRH Scanner"
+  version: "1.0.0"
+  debug: false
+  log_level: "info"
+  log_file: "./logs/scanner.log"
+  max_memory_mb: 512
+
+scan:
+  workers: 50
+  timeout: "10s"
+  delay: "0s"
+  follow_redirect: true
+  user_agent: "ZRH-Scanner/1.0"
+  default_ports: [80, 443, 8080, 8443]
+  headers:
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    Accept-Language: "en-US,en;q=0.5"
+    Accept-Encoding: "gzip, deflate"
+  enable_ssl_check: true
+  enable_zrh: true
+  isp_profile: "auto"
+
+proxy:
+  enabled: false
+  file: "./proxies.txt"
+  rotate: true
+  timeout: "5s"
+  protocols: ["http", "socks5"]
+
+output:
+  format: "json"
+  directory: "./results"
+  timestamp: true
+  screenshot: false
+
+zrh:
+  signatures:
+    - isp: "Dialog"
+      name: "Dialog Zero Rated"
+      status_codes: [200, 204, 301, 302]
+      headers: ["X-Zero-Rated", "X-Free-Data"]
+      body_patterns: ["zero.rated", "free.data"]
+      response_time_max_ms: 5000
+      confidence: 0.6
+    - isp: "Mobitel"
+      name: "Mobitel Free Host"
+      status_codes: [200, 403, 404]
+      headers: ["X-Mobitel-Free"]
+      body_patterns: ["mobitel.free"]
+      response_time_max_ms: 8000
+      confidence: 0.6
+    - isp: "Hutch"
+      name: "Hutch Zero Data"
+      status_codes: [200, 301, 302]
+      headers: ["X-Hutch-Free", "X-Zero-Data"]
+      body_patterns: ["hutch free", "zero data"]
+      response_time_max_ms: 6000
+      confidence: 0.6
+    - isp: "Generic"
+      name: "Generic Zero Rated"
+      status_codes: [200, 204, 301, 302, 400, 401, 403, 404]
+      headers: ["X-Zero-Rated", "X-Free-Data", "X-No-Charge"]
+      body_patterns: ["zero rated", "free data", "no charge"]
+      response_time_max_ms: 10000
+      confidence: 0.8
