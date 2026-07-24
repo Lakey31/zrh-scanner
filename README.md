@@ -23,7 +23,7 @@
 ### From Source
 
 ```bash
-git clone https://github.com/mataberiyo/zrh-scanner.git
+git clone https://github.com/Lakey31/zrh-scanner.git
 cd zrh-scanner
 chmod +x scripts/build.sh
 ./scripts/build.sh
