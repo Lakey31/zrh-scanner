@@ -3,8 +3,6 @@ package zrh
 import (
 	"regexp"
 	"strings"
-	"time"
-
 	"github.com/mataberiyo/zrh-scanner/internal/logger"
 	"github.com/mataberiyo/zrh-scanner/internal/models"
 	"go.uber.org/zap"
@@ -84,8 +82,8 @@ func (d *Detector) calculateScore(result *models.ScanResult, sig models.ZRHSigna
 	checks++
 
 	// Response time check
-	if sig.ResponseTimeMaxMs > 0 {
-		if int(result.ResponseTime.Milliseconds()) <= sig.ResponseTimeMaxMs {
+	if sig.ResponseTimeMax > 0 {
+		if int(result.ResponseTime.Milliseconds()) <= sig.ResponseTimeMax {
 			score += 0.2
 		}
 	}
@@ -121,7 +119,7 @@ func defaultSignatures() []models.ZRHSignature {
 			StatusCodes:     []int{200, 204, 301, 302, 307, 308},
 			Headers:         []string{"X-Zero-Rated", "X-Free-Data", "X-Dialog-Free"},
 			BodyPatterns:    []string{"zero rated", "free data", "dialog free"},
-			ResponseTimeMaxMs: 5000,
+			ResponseTimeMax: 5000,
 			Confidence:      0.6,
 		},
 		{
@@ -130,7 +128,7 @@ func defaultSignatures() []models.ZRHSignature {
 			StatusCodes:     []int{200, 403, 404},
 			Headers:         []string{"X-Mobitel-Free", "X-Free-Host"},
 			BodyPatterns:    []string{"mobitel free", "free.host"},
-			ResponseTimeMaxMs: 8000,
+			ResponseTimeMax: 8000,
 			Confidence:      0.6,
 		},
 		{
@@ -139,7 +137,7 @@ func defaultSignatures() []models.ZRHSignature {
 			StatusCodes:     []int{200, 301, 302},
 			Headers:         []string{"X-Hutch-Free", "X-Zero-Data"},
 			BodyPatterns:    []string{"hutch free", "zero data"},
-			ResponseTimeMaxMs: 6000,
+			ResponseTimeMax: 6000,
 			Confidence:      0.6,
 		},
 		{
@@ -148,7 +146,7 @@ func defaultSignatures() []models.ZRHSignature {
 			StatusCodes:     []int{200, 204},
 			Headers:         []string{"X-Airtel-Free", "X-Free-Zone"},
 			BodyPatterns:    []string{"airtel free", "free zone"},
-			ResponseTimeMaxMs: 5000,
+			ResponseTimeMax: 5000,
 			Confidence:      0.6,
 		},
 		{
@@ -157,7 +155,7 @@ func defaultSignatures() []models.ZRHSignature {
 			StatusCodes:     []int{200, 204, 301, 302, 400, 401, 403, 404},
 			Headers:         []string{"X-Zero-Rated", "X-Free-Data", "X-No-Charge"},
 			BodyPatterns:    []string{"zero rated", "free data", "no charge"},
-			ResponseTimeMaxMs: 10000,
+			ResponseTimeMax: 10000,
 			Confidence:      0.8,
 		},
 	}

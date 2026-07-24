@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"strings"
 	"time"
 
 	"github.com/mataberiyo/zrh-scanner/internal/logger"
@@ -99,7 +100,7 @@ func ListSavedScans() ([]models.ScanState, error) {
 
 	var states []models.ScanState
 	for _, entry := range entries {
-		if filepath.Ext(entry.Name()) == ".json" {
+		if strings.HasSuffix(entry.Name(), ".state.json") {
 			data, err := os.ReadFile(filepath.Join(stateDir, entry.Name()))
 			if err != nil {
 				continue

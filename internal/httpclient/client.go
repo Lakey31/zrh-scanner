@@ -1,9 +1,7 @@
 package httpclient
 
 import (
-	"crypto/tls"
 	"fmt"
-	"io"
 	"net"
 	"strings"
 	"time"
@@ -48,7 +46,9 @@ func NewClient(timeout time.Duration, followRedirect bool, userAgent string) *Cl
 func (c *Client) SetProxyDialer(dialer func(network, addr string) (net.Conn, error)) {
 	c.proxyDialer = dialer
 	if dialer != nil {
-		c.client.Dial = dialer
+		c.client.Dial = func(addr string) (net.Conn, error) {
+			return dialer("tcp", addr)
+		}
 	}
 }
 

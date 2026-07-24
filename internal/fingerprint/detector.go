@@ -2,7 +2,6 @@ package fingerprint
 
 import (
 	"regexp"
-	"strings"
 
 	"github.com/mataberiyo/zrh-scanner/internal/models"
 )

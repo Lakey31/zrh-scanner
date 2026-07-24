@@ -311,12 +311,12 @@ func (u *Updater) ShouldCheckUpdate() bool {
 		return true
 	}
 
-	var lastCheck time.Time
-	if _, err := fmt.Sscanf(string(data), "%d", &lastCheck.Unix); err != nil {
+	var lastCheckSec int64
+	if _, err := fmt.Sscanf(string(data), "%d", &lastCheckSec); err != nil {
 		return true
 	}
 
-	return time.Since(lastCheck) > u.checkInterval
+	return time.Since(time.Unix(lastCheckSec, 0)) > u.checkInterval
 }
 
 // RecordCheckTime records the last update check time
