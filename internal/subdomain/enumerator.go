@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mataberiyo/zrh-scanner/internal/logger"
+	"github.com/mataberiyo/zrh-scanner/internal/models"
 	"go.uber.org/zap"
 )
 
@@ -43,7 +44,7 @@ func NewEnumerator(workers int, timeout time.Duration) *Enumerator {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Enumerator{
 		workers:   workers,
-		timeout:   timeout,
+		.timeout:  timeout,
 		resolvers: []string{
 			"8.8.8.8:53",      // Google
 			"1.1.1.1:53",      // Cloudflare
@@ -211,7 +212,7 @@ func (e *Enumerator) httpCheck(result Result, port int) Result {
 		scheme = "https"
 	}
 
-	_ = fmt.Sprintf("%s://%s:%d", scheme, result.Subdomain, port)
+	url := fmt.Sprintf("%s://%s:%d", scheme, result.Subdomain, port)
 
 	// Simple TCP connect check (fast)
 	addr := fmt.Sprintf("%s:%d", result.Subdomain, port)

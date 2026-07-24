@@ -177,9 +177,9 @@ func (m *Manager) GetStats() (completed, total int) {
 // SetStatus updates scan status
 func (m *Manager) SetStatus(status string) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.state.Status = status
 	m.state.LastUpdated = time.Now()
-	m.mu.Unlock()
 	m.Save()
 }
 
@@ -235,6 +235,7 @@ func (m *Manager) Stop() {
 // Complete marks scan as completed
 func (m *Manager) Complete() {
 	m.SetStatus("completed")
+	m.Save()
 }
 
 // Cleanup removes state file

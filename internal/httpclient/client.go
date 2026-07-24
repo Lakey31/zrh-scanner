@@ -1,7 +1,9 @@
 package httpclient
 
 import (
+	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"time"
@@ -14,12 +16,12 @@ import (
 
 // Client wraps fasthttp for scanning
 type Client struct {
-	client        *fasthttp.Client
-	timeout       time.Duration
-	followRedirect bool
-	userAgent     string
-	customHeaders map[string]string
-	proxyDialer   func(network, addr string) (net.Conn, error)
+	client          *fasthttp.Client
+	timeout         time.Duration
+	followRedirect  bool
+	userAgent       string
+	customHeaders   map[string]string
+	proxyDialer     func(network, addr string) (net.Conn, error)
 }
 
 // NewClient creates a new HTTP client
@@ -38,6 +40,7 @@ func NewClient(timeout time.Duration, followRedirect bool, userAgent string) *Cl
 		userAgent:      userAgent,
 		customHeaders:  make(map[string]string),
 	}
+
 	return c
 }
 
@@ -45,9 +48,7 @@ func NewClient(timeout time.Duration, followRedirect bool, userAgent string) *Cl
 func (c *Client) SetProxyDialer(dialer func(network, addr string) (net.Conn, error)) {
 	c.proxyDialer = dialer
 	if dialer != nil {
-		c.client.Dial = func(addr string) (net.Conn, error) {
-			return dialer("tcp", addr)
-		}
+		c.client.Dial = dialer
 	}
 }
 
@@ -89,6 +90,7 @@ func (c *Client) Request(target models.Target, method string) (*models.ScanResul
 	req.Header.Set("Accept-Encoding", "gzip, deflate")
 	req.Header.Set("Connection", "close")
 
+	// Custom headers
 	for k, v := range c.customHeaders {
 		req.Header.Set(k, v)
 	}
@@ -103,30 +105,36 @@ func (c *Client) Request(target models.Target, method string) (*models.ScanResul
 		logger.Get().Debug("Request failed",
 			zap.String("target", uri),
 			zap.Error(err))
-		return result, nil
+		return result, nil // Return result with error, don't fail
 	}
 
 	result.Reachable = true
 	result.StatusCode = resp.StatusCode()
 	result.StatusText = string(resp.Header.StatusMessage())
 
+	// Extract headers
 	resp.Header.VisitAll(func(key, value []byte) {
 		result.Headers[string(key)] = string(value)
 	})
 
+	// Extract server
 	if server := resp.Header.Peek("Server"); len(server) > 0 {
 		result.Server = string(server)
 	}
 
+	// Body preview (first 2KB)
 	body := resp.Body()
 	if len(body) > 2048 {
 		body = body[:2048]
 	}
 	result.BodyPreview = string(body)
+
+	// Extract title
 	result.Title = extractTitle(result.BodyPreview)
 
+	// SSL info for HTTPS
 	if scheme == "https" {
-		result.SSLInfo = &models.SSLInfo{Version: "TLS 1.2+"}
+		result.SSLInfo = c.extractSSLInfo(uri)
 	}
 
 	logger.Get().Debug("Request success",
@@ -150,6 +158,14 @@ func extractTitle(html string) string {
 	return strings.TrimSpace(html[start : start+end])
 }
 
+func (c *Client) extractSSLInfo(uri string) *models.SSLInfo {
+	// Simplified SSL info extraction
+	// In production, use tls.Dial to get real cert info
+	return &models.SSLInfo{
+		Version: "TLS 1.2+",
+	}
+}
+
 // GetBody fetches full body content
 func (c *Client) GetBody(target string) ([]byte, error) {
 	req := fasthttp.AcquireRequest()
@@ -170,4 +186,7 @@ func (c *Client) GetBody(target string) ([]byte, error) {
 	return body, nil
 }
 
-func (c *Client) Close() {}
+// Close releases resources
+func (c *Client) Close() {
+	// fasthttp client doesn't need explicit close
+}

@@ -2,6 +2,7 @@ package portscan
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"

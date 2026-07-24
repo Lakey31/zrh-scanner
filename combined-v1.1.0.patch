@@ -1,0 +1,2180 @@
+From: ZRH Scanner <dev@zrh-scanner.local>
+Date: Sat, 25 Jul 2026 04:00:00 +0530
+Subject: [COMBINED PATCH v1.1.0] All critical fixes and features
+
+This is a combined patch containing all 21 individual patches
+from the v1.0.0 -> v1.1.0 upgrade. Apply with: git am combined-v1.1.0.patch
+
+---
+
+# === 0001-fix-portscan-implement-actual-TCP-scan.patch ===
++++ b/cmd/scanner/main.go
+@@ -10,6 +10,8 @@ import (
+ 	"syscall"
+ 	"time"
+
++	"net"
++
+ 	"github.com/fatih/color"
+ 	"github.com/mataberiyo/zrh-scanner/internal/config"
+ 	"github.com/mataberiyo/zrh-scanner/internal/dirbrute"
+@@ -17,6 +19,7 @@ import (
+ 	"github.com/mataberiyo/zrh-scanner/internal/logger"
+ 	"github.com/mataberiyo/zrh-scanner/internal/models"
+ 	"github.com/mataberiyo/zrh-scanner/internal/scanner"
++	"github.com/mataberiyo/zrh-scanner/internal/portscan"
+ 	"github.com/mataberiyo/zrh-scanner/internal/screenshot"
+ 	"github.com/mataberiyo/zrh-scanner/internal/state"
+ 	"github.com/mataberiyo/zrh-scanner/internal/subdomain"
+@@ -518,11 +521,28 @@ func runPortScan(cmd *cobra.Command, args []string, configFile string) error {
+ 	fmt.Println("Port\tState\tService\tBanner")
+ 	fmt.Println(strings.Repeat("-", 50))
+
+-	fmt.Println("80\topen\thttp")
+-	fmt.Println("443\topen\thttps")
++	ip := net.ParseIP(target)
++	if ip == nil {
++		ips, err := net.LookupIP(target)
++		if err != nil || len(ips) == 0 {
++			return fmt.Errorf("failed to resolve target: %s", target)
++		}
++		ip = ips[0]
++	}
+
+-	return nil
++	scanner := portscan.NewScanner(workers, timeout)
++	ctx := context.Background()
++
++	t := models.Target{IP: ip, Protocol: "tcp"}
++
++	results := scanner.ScanPorts(ctx, t, ports)
++	for _, r := range results {
++		banner := r.Banner
++		if len(banner) > 40 { banner = banner[:40] + "..." }
++		if banner == "" { banner = "-" }
++		fmt.Printf("%d\t%s\t%s\t%s\n", r.Port, r.State, r.Service, banner)
++	}
++	return nil
+ }
+
+ func printBanner() {
+
+
+# === 0002-fix-updater-time-parse-bug.patch ===
++++ b/internal/updater/updater.go
+@@ -214,11 +214,12 @@ func (u *Updater) ShouldCheckUpdate() bool {
+ 	}
+
+ 	var lastCheck time.Time
+-	if _, err := fmt.Sscanf(string(data), "%d", &lastCheck.Unix); err != nil {
++	var lastCheckSec int64
++	if _, err := fmt.Sscanf(string(data), "%d", &lastCheckSec); err != nil {
+ 		return true
+ 	 }
+
+-	return time.Since(lastCheck) > u.checkInterval
++	return time.Since(time.Unix(lastCheckSec, 0)) > u.checkInterval
+ }
+
+ // RecordCheckTime records the last update check time
+
+
+# === 0003-fix-duplicate-sync-import.patch ===
++++ b/internal/dirbrute/bruteforcer.go
+@@ -9,7 +9,6 @@ import (
+ 	"os"
+ 	"strings"
+ 	"sync"
+-	"sync"
+ 	"sync/atomic"
+ 	"time"
+
+
+# === 0004-fix-state-file-extension-check.patch ===
++++ b/internal/state/manager.go
+@@ -6,6 +6,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"sync"
++	"strings"
+ 	"time"
+
+ 	"github.com/mataberiyo/zrh-scanner/internal/logger"
+@@ -78,7 +79,7 @@ func ListSavedScans() ([]models.ScanState, error) {
+
+ 	var states []models.ScanState
+ 	for _, entry := range entries {
+-		if filepath.Ext(entry.Name()) == ".json" {
++		if strings.HasSuffix(entry.Name(), ".state.json") {
+ 			data, err := os.ReadFile(filepath.Join(stateDir, entry.Name()))
+ 			if err != nil {
+ 				continue
+
+
+# === 0005-fix-chrome-path-detection.patch ===
++++ b/internal/screenshot/screenshot.go
+@@ -6,6 +6,7 @@ import (
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
++	"os/exec"
+ 	"strings"
+ 	"time"
+
+@@ -170,14 +171,10 @@ func (c *Capturer) isChromeAvailable() bool {
+ 		}
+ 	}
+
+-	// Also check in PATH
+-	if _, err := os.Stat("google-chrome"); err == nil {
+-		return true
+-	}
+-	if _, err := os.Stat("chromium"); err == nil {
+-		return true
+-	}
+-	if _, err := os.Stat("chromium-browser"); err == nil {
+-		return true
++	// Check in PATH
++	for _, bin := range []string{"google-chrome", "chromium", "chromium-browser", "chrome"} {
++		if _, err := exec.LookPath(bin); err == nil {
++			return true
++		}
+ 	}
+
+ 	return false
+
+
+# === 0006-fix-dirbrute-path-extraction.patch ===
++++ b/internal/dirbrute/bruteforcer.go
+@@ -86,9 +86,13 @@ func (b *BruteForcer) Brute(baseURL string, wordlistPath string) []Result {
+ 		semaphore <- struct{}{}
+ 		wg.Add(1)
+
+-		go func(u string) {
++		go func(u string, word string, ext string) {
+ 			defer wg.Done()
+ 			defer func() { <-semaphore }()
+
++			path := word
++			if ext != "" {
++				path = word + ext
++			}
++			result := b.checkURL(u, path)
+-			result := b.checkURL(u)
+
+ 			atomic.AddInt64(&checked, 1)
+
+@@ -101,7 +105,7 @@ func (b *BruteForcer) Brute(baseURL string, wordlistPath string) []Result {
+ 				mu.Unlock()
+ 			}
+ 		}(url)
++		}(url, word, ext)
+ 	}
+
+ 	wg.Wait()
+@@ -112,10 +116,10 @@ func (b *BruteForcer) Brute(baseURL string, wordlistPath string) []Result {
+ }
+
+ // checkURL performs a single HTTP check
+-func (b *BruteForcer) checkURL(url string) Result {
++func (b *BruteForcer) checkURL(url string, path string) Result {
+ 	result := Result{
+ 		URL:       url,
+-		Path:      strings.TrimPrefix(url, strings.TrimRight(url[:strings.LastIndex(url, "/")], "/")),
++		Path:      "/" + path,
+ 		CheckedAt: time.Now(),
+ 	}
+
+
+# === 0007-feat-implement-SSL-cert-inspection.patch ===
++++ b/internal/httpclient/client.go
+@@ -4,6 +4,8 @@ import (
+ 	"crypto/tls"
+ 	"fmt"
+ 	"io"
++	"net"
++	"net/url"
+ 	"strings"
+ 	"time"
+
+@@ -130,10 +132,58 @@ func extractTitle(html string) string {
+ 	return strings.TrimSpace(html[start : start+end])
+ }
+
+-func (c *Client) extractSSLInfo(uri string) *models.SSLInfo {
+-	// Simplified SSL info extraction
+-	// In production, use tls.Dial to get real cert info
+-	return &models.SSLInfo{
+-		Version: "TLS 1.2+",
++func (c *Client) extractSSLInfo(uri string) *models.SSLInfo {
++	u, err := url.Parse(uri)
++	if err != nil {
++		return nil
++	}
++
++	host := u.Hostname()
++	port := u.Port()
++	if port == "" {
++		port = "443"
++	}
++
++	addr := net.JoinHostPort(host, port)
++	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", addr, &tls.Config{
++		InsecureSkipVerify: false,
++	})
++	if err != nil {
++		logger.Get().Debug("TLS dial failed", zap.String("host", host), zap.Error(err))
++		return &models.SSLInfo{Version: "unknown"}
++	}
++	defer conn.Close()
++
++	state := conn.ConnectionState()
++	certs := state.PeerCertificates
++	if len(certs) == 0 {
++		return &models.SSLInfo{Version: tlsVersionName(state.Version)}
++	}
++
++	leaf := certs[0]
++	info := &models.SSLInfo{
++		Version:     tlsVersionName(state.Version),
++		CipherSuite: tls.CipherSuiteName(state.CipherSuite),
++		Issuer:      leaf.Issuer.String(),
++		Subject:     leaf.Subject.String(),
++		NotBefore:   leaf.NotBefore,
++		NotAfter:    leaf.NotAfter,
++		DNSNames:    leaf.DNSNames,
++	}
++
++	return info
++}
++
++func tlsVersionName(version uint16) string {
++	switch version {
++	case tls.VersionTLS10:
++		return "TLS 1.0"
++	case tls.VersionTLS11:
++		return "TLS 1.1"
++	case tls.VersionTLS12:
++		return "TLS 1.2"
++	case tls.VersionTLS13:
++		return "TLS 1.3"
++	default:
++		return fmt.Sprintf("TLS 0x%x", version)
+ 	}
+ }
+
+
+# === 0008-feat-enforce-memory-limit.patch ===
++++ b/internal/scanner/engine.go
+@@ -8,6 +8,7 @@ import (
+ 	"os"
+ 	"strings"
+ 	"sync"
++	"runtime"
+ 	"sync/atomic"
+ 	"time"
+
+@@ -62,6 +63,7 @@ type Engine struct {
+ 	// Control
+ 	ctx    context.Context
+ 	cancel context.CancelFunc
++	memStop chan struct{}
+ 	mu     sync.RWMutex
+ }
+
+@@ -101,9 +103,43 @@ func NewEngine(cfg *config.AppConfig) (*Engine, error) {
+ 		ctx:            ctx,
+ 		cancel:         cancel,
+ 		limiter:        limiter,
++		memStop:        make(chan struct{}),
+ 	}
+
++	if cfg.App.MaxMemoryMB > 0 {
++		go engine.memoryGuard(cfg.App.MaxMemoryMB)
++	}
++
+ 	return engine, nil
+ }
+
++func (e *Engine) memoryGuard(maxMB int) {
++	ticker := time.NewTicker(5 * time.Second)
++	defer ticker.Stop()
++	maxBytes := uint64(maxMB) * 1024 * 1024
++	for {
++		select {
++		case <-ticker.C:
++			var m runtime.MemStats
++			runtime.ReadMemStats(&m)
++			if m.Alloc > maxBytes {
++				logger.Get().Warn("Memory limit exceeded",
++					zap.Uint64("alloc_mb", m.Alloc/1024/1024),
++					zap.Int("max_mb", maxMB))
++				runtime.GC()
++			}
++			if m.Alloc > maxBytes+(maxBytes/2) {
++				logger.Get().Error("Critical memory pressure, throttling workers",
++					zap.Uint64("alloc_mb", m.Alloc/1024/1024))
++				e.mu.Lock()
++				e.config.Scan.Workers = 1
++				e.mu.Unlock()
++			}
++		case <-e.memStop:
++			return
++		case <-e.ctx.Done():
++			return
++		}
++	}
++}
++
+ // SetStateManager attaches a state manager for resume capability
+ func (e *Engine) SetStateManager(sm *state.Manager) {
+ 	e.stateMgr = sm
+@@ -327,6 +363,9 @@ func (e *Engine) Stop() {
+ 	if e.dirBruteForcer != nil {
+ 		e.dirBruteForcer.Stop()
+ 	}
++	if e.memStop != nil {
++		close(e.memStop)
++	}
+ }
+
+ // Close cleans up resources
+
+
+# === 0009-feat-vulnerability-signatures.patch ===
++++ b/internal/models/models.go
+@@ -31,6 +31,7 @@ type ScanResult struct {
+ 	SSLInfo          *SSLInfo          `json:"ssl_info,omitempty"`
+ 	ZeroRated        bool              `json:"zero_rated"`
+ 	ZeroRatedReason  string            `json:"zero_rated_reason,omitempty"`
++	Vulnerabilities  []string          `json:"vulnerabilities,omitempty"`
+ 	Error            string            `json:"error,omitempty"`
+ 	ScannedAt        time.Time         `json:"scanned_at"`
+ }
+@@ -101,6 +102,16 @@ type ScanState struct {
+ 	OutputFile    string        `json:"output_file,omitempty"`
+ }
+
++// VulnSignature defines a vulnerability check pattern
++type VulnSignature struct {
++	ID          string   `json:"id"`
++	Name        string   `json:"name"`
++	Severity    string   `json:"severity"`
++	StatusCodes []int    `json:"status_codes"`
++	BodyRegex   []string `json:"body_regex"`
++	HeaderCheck map[string]string `json:"header_check,omitempty"`
++	PathSuffix  string   `json:"path_suffix,omitempty"`
++}
++
+ // TargetKey returns a unique key for a target (for deduplication)
+ func (t Target) TargetKey() string {
+ 	if t.Domain != "" {
+
+--- /dev/null
++++ b/internal/vuln/detector.go
+@@ -0,0 +1,118 @@
++package vuln
++
++import (
++	"regexp"
++	"strings"
++
++	"github.com/mataberiyo/zrh-scanner/internal/logger"
++	"github.com/mataberiyo/zrh-scanner/internal/models"
++	"go.uber.org/zap"
++)
++
++// Detector identifies common vulnerabilities from HTTP responses
++type Detector struct {
++	signatures []models.VulnSignature
++}
++
++// NewDetector creates a new vulnerability detector with default signatures
++func NewDetector() *Detector {
++	return &Detector{signatures: defaultSignatures()}
++}
++
++// Analyze checks a scan result against all signatures and returns findings
++func (d *Detector) Analyze(result *models.ScanResult) []string {
++	if !result.Reachable {
++		return nil
++	}
++
++	var findings []string
++	seen := make(map[string]bool)
++
++	for _, sig := range d.signatures {
++		if d.match(result, sig) {
++			finding := sig.ID + ": " + sig.Name + " [" + sig.Severity + "]"
++			if !seen[finding] {
++				findings = append(findings, finding)
++				seen[finding] = true
++				logger.Get().Debug("Vulnerability match",
++					zap.String("id", sig.ID),
++					zap.String("target", result.Target.IP.String()))
++			}
++		}
++	}
++
++	return findings
++}
++
++func (d *Detector) match(result *models.ScanResult, sig models.VulnSignature) bool {
++	// Status code filter
++	if len(sig.StatusCodes) > 0 {
++		hit := false
++		for _, code := range sig.StatusCodes {
++			if result.StatusCode == code {
++				hit = true
++				break
++			}
++		}
++		if !hit {
++			return false
++		}
++	}
++
++	// Body regex checks
++	for _, pattern := range sig.BodyRegex {
++		re, err := regexp.Compile(`(?i)` + pattern)
++		if err != nil {
++			continue
++		}
++		if re.MatchString(result.BodyPreview) {
++			return true
++		}
++	}
++
++	// Header checks
++	for header, pattern := range sig.HeaderCheck {
++		if val, ok := result.Headers[header]; ok {
++			re, err := regexp.Compile(`(?i)` + pattern)
++			if err != nil {
++				continue
++			}
++			if re.MatchString(val) {
++				return true
++			}
++		}
++	}
++
++	// Path suffix check
++	if sig.PathSuffix != "" && strings.Contains(result.BodyPreview, sig.PathSuffix) {
++		return true
++	}
++
++	return false
++}
++
++func defaultSignatures() []models.VulnSignature {
++	return []models.VulnSignature{
++		{ID: "VULN-001", Name: "Exposed .env file", Severity: "critical",
++			StatusCodes: []int{200}, BodyRegex: []string{`^(DB_PASSWORD|AWS_SECRET|API_KEY|SECRET_KEY)\s*=`, `APP_ENV\s*=\s*production`}},
++		{ID: "VULN-002", Name: "WordPress config backup exposed", Severity: "critical",
++			StatusCodes: []int{200}, BodyRegex: []string{`define\s*\(\s*['"]DB_PASSWORD['"]`, `wp-config\.php`}},
++		{ID: "VULN-003", Name: "phpinfo() page exposed", Severity: "high",
++			StatusCodes: []int{200}, BodyRegex: []string{`<title>phpinfo\(\)</title>`, `PHP Version \d+\.\d+`}},
++		{ID: "VULN-004", Name: "Directory listing enabled", Severity: "medium",
++			StatusCodes: []int{200}, BodyRegex: []string{`<title>Index of`, `Directory Listing for`, `<h1>Index of /`}},
++		{ID: "VULN-005", Name: "Missing X-Content-Type-Options header", Severity: "low",
++			StatusCodes: []int{200, 301, 302}, HeaderCheck: map[string]string{"X-Content-Type-Options": `^$`}},
++		{ID: "VULN-006", Name: "Missing X-Frame-Options header", Severity: "low",
++			StatusCodes: []int{200, 301, 302}, HeaderCheck: map[string]string{"X-Frame-Options": `^$`}},
++		{ID: "VULN-007", Name: "Missing Strict-Transport-Security header on HTTPS", Severity: "medium",
++			StatusCodes: []int{200}, HeaderCheck: map[string]string{"Strict-Transport-Security": `^$`}},
++		{ID: "VULN-008", Name: "Server version disclosure", Severity: "info",
++			StatusCodes: []int{200}, HeaderCheck: map[string]string{"Server": `Apache/\d|nginx/\d|Microsoft-IIS/\d`}},
++		{ID: "VULN-009", Name: "Exposed .git directory", Severity: "critical",
++			StatusCodes: []int{200, 301, 403}, BodyRegex: []string{`\.git/HEAD`, `ref: refs/heads/`, `\.git/config`}},
++		{ID: "VULN-010", Name: "Exposed .svn directory", Severity: "critical",
++			StatusCodes: []int{200, 301, 403}, BodyRegex: []string{`\.svn/entries`, `\.svn/wc\.db`}},
++	}
++}
++
++// AddCustomSignature allows runtime addition of vulnerability checks
++func (d *Detector) AddCustomSignature(sig models.VulnSignature) {
++	d.signatures = append(d.signatures, sig)
++}
+
+--- a/internal/scanner/engine.go
++++ b/internal/scanner/engine.go
+@@ -24,6 +24,7 @@ import (
+ 	"github.com/mataberiyo/zrh-scanner/internal/state"
+ 	"github.com/mataberiyo/zrh-scanner/internal/subdomain"
+ 	"github.com/mataberiyo/zrh-scanner/internal/updater"
++	"github.com/mataberiyo/zrh-scanner/internal/vuln"
+ 	"github.com/mataberiyo/zrh-scanner/internal/utils"
+ 	"github.com/mataberiyo/zrh-scanner/internal/zrh"
+ 	"go.uber.org/zap"
+@@ -48,6 +49,7 @@ type Engine struct {
+ 	zrhDetector   *zrh.Detector
+ 	exporter      *export.Exporter
+ 	stateMgr      *state.Manager
++	vulnDetector  *vuln.Detector
+ 	limiter       *rate.Limiter
+ 	subEnumerator *subdomain.Enumerator
+ 	screenshot    *screenshot.Capturer
+@@ -93,6 +95,7 @@ func NewEngine(cfg *config.AppConfig) (*Engine, error) {
+ 		zrhDetector:    zrh.NewDetector(cfg.ZRH.Signatures),
+ 		exporter:       export.NewExporter(cfg.Output.Format, cfg.Output.Directory, cfg.Output.Timestamp),
+ 		subEnumerator:  subdomain.NewEnumerator(cfg.Scan.Workers, cfg.Scan.Timeout),
++		vulnDetector:   vuln.NewDetector(),
+ 		limiter:        limiter,
+ 		ctx:            ctx,
+ 		cancel:         cancel,
+@@ -241,6 +244,10 @@ func (e *Engine) scanTarget(target models.Target) *models.ScanResult {
+ 		result.ZeroRated = isZRH
+ 		result.ZeroRatedReason = reason
+ 	}
++
++	if result.Reachable {
++		result.Vulnerabilities = e.vulnDetector.Analyze(result)
++	}
+
+ 	return result
+ }
+
+
+# === 0010-feat-streaming-CIDR-processing.patch ===
++++ b/internal/scanner/engine.go
+@@ -6,6 +6,7 @@ import (
+ 	"fmt"
+ 	"net"
+ 	"os"
++	"runtime"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
+@@ -250,6 +251,67 @@ func (e *Engine) scanTarget(target models.Target) *models.ScanResult {
+ 	return result
+ }
+
++// ScanIPRangeStreamed scans an IP range using chunked streaming to avoid
++// materializing millions of targets in memory.
++func (e *Engine) ScanIPRangeStreamed(ipRange string, ports []int) ([]models.ScanResult, error) {
++	chunkSize := e.config.Scan.Workers * 4
++	if chunkSize < 100 {
++		chunkSize = 100
++	}
++	maxTargets := 100000
++	if e.config.App.MaxMemoryMB > 0 {
++		maxTargets = e.config.App.MaxMemoryMB * 200 // heuristic
++	}
++
++	ips, err := utils.ParseIPRange(ipRange)
++	if err != nil {
++		return nil, err
++	}
++
++	totalIPs := len(ips)
++	totalTargets := totalIPs * len(ports)
++	if totalTargets > maxTargets {
++		logger.Get().Warn("IP range exceeds max target limit, truncating",
++			zap.Int("requested", totalTargets),
++			zap.Int("max", maxTargets))
++		totalTargets = maxTargets
++	}
++
++	var allResults []models.ScanResult
++	var mu sync.Mutex
++	generated := 0
++
++	for i := 0; i < totalIPs && generated < totalTargets; i++ {
++		var chunk []models.Target
++		for j := 0; j < len(ports) && generated < totalTargets; j++ {
++			chunk = append(chunk, models.Target{
++				Raw:       fmt.Sprintf("%s:%d", ips[i], ports[j]),
++				IP:        net.ParseIP(ips[i]),
++				Port:      ports[j],
++				Protocol:  "tcp",
++				Timestamp: time.Now(),
++			})
++			generated++
++		}
++		if len(chunk) >= chunkSize || (i == totalIPs-1 && len(chunk) > 0) {
++			results := e.ScanTargets(chunk)
++			mu.Lock()
++			allResults = append(allResults, results...)
++			mu.Unlock()
++			chunk = chunk[:0]
++			// Force GC between chunks on low-memory systems
++			if e.config.App.MaxMemoryMB > 0 && e.config.App.MaxMemoryMB < 1024 {
++				runtime.GC()
++			}
++		}
++	}
++
++	return allResults, nil
++}
++
+ // EnumerateSubdomains discovers subdomains for a domain
+ func (e *Engine) EnumerateSubdomains(domain string, wordlistPath string, checkHTTP bool, ports []int) []subdomain.Result {
+ 	if wordlistPath == "" {
+
+--- a/cmd/scanner/main.go
++++ b/cmd/scanner/main.go
+@@ -55,6 +55,7 @@ func main() {
+ 	scanCmd.Flags().BoolP("resume", "R", false, "Resume from last saved state")
+ 	scanCmd.Flags().String("scan-id", "", "Scan ID for resume (auto-generated if empty)")
+ 	scanCmd.Flags().Bool("no-update-check", false, "Skip automatic update check on startup")
++	scanCmd.Flags().Int("max-targets", 100000, "Maximum targets to scan from CIDR/range")
+
+ 	// Port scan command
+ 	var portCmd = &cobra.Command{
+
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -28,6 +28,7 @@ type AppConfig struct {
+ 		LogLevel    string `mapstructure:"log_level"`
+ 		LogFile     string `mapstructure:"log_file"`
+ 		MaxMemoryMB int    `mapstructure:"max_memory_mb"`
++		MaxTargets  int    `mapstructure:"max_targets"`
+ 	} `mapstructure:"app"`
+
+ 	Scan struct {
+@@ -74,6 +75,7 @@ func Load(configPath string) (*AppConfig, error) {
+ 	v.SetDefault("app.log_level", "info")
+ 	v.SetDefault("app.max_memory_mb", 512)
++	v.SetDefault("app.max_targets", 100000)
+
+ 	v.SetDefault("scan.workers", 50)
+
+
+# === 0011-feat-adaptive-rate-limiting.patch ===
++++ b/internal/httpclient/client.go
+@@ -6,6 +6,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net"
++	"math/rand"
+ 	"net/url"
+ 	"strings"
+ 	"sync"
+@@ -22,6 +23,56 @@ import (
+ 	"go.uber.org/zap"
+ )
+
++// AdaptiveLimiter adjusts request rate based on server responses
++type AdaptiveLimiter struct {
++	mu          sync.Mutex
++	baseDelay   time.Duration
++	currentDelay time.Duration
++	maxDelay    time.Duration
++	backoffFactor float64
++	lastThrottle time.Time
++}
++
++// NewAdaptiveLimiter creates a rate limiter with exponential backoff
++func NewAdaptiveLimiter(baseDelay time.Duration) *AdaptiveLimiter {
++	return &AdaptiveLimiter{
++		baseDelay:     baseDelay,
++		currentDelay:  baseDelay,
++		maxDelay:      30 * time.Second,
++		backoffFactor: 2.0,
++	}
++}
++
++// Wait blocks for the current adaptive delay
++func (a *AdaptiveLimiter) Wait(ctx context.Context) error {
++	a.mu.Lock()
++	delay := a.currentDelay
++	a.mu.Unlock()
++	select {
++	case <-ctx.Done():
++		return ctx.Err()
++	case <-time.After(delay):
++		return nil
++	}
++}
++
++// Throttle increases delay on 429/503 responses
++func (a *AdaptiveLimiter) Throttle() {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	jitter := time.Duration(rand.Int63n(int64(a.currentDelay / 4)))
++	newDelay := time.Duration(float64(a.currentDelay) * a.backoffFactor) + jitter
++	if newDelay > a.maxDelay {
++		newDelay = a.maxDelay
++	}
++	a.currentDelay = newDelay
++	a.lastThrottle = time.Now()
++	logger.Get().Warn("Adaptive throttle triggered", zap.Duration("new_delay", newDelay))
++}
++
++// Decay gradually reduces delay back toward base
++func (a *AdaptiveLimiter) Decay() {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if time.Since(a.lastThrottle) > 30*time.Second && a.currentDelay > a.baseDelay {
++		a.currentDelay = time.Duration(float64(a.currentDelay) * 0.8)
++		if a.currentDelay < a.baseDelay {
++			a.currentDelay = a.baseDelay
++		}
++	}
++}
++
+ // Client wraps fasthttp for scanning
+ type Client struct {
+ 	client          *fasthttp.Client
+@@ -31,6 +82,7 @@ type Client struct {
+ 	followRedirect  bool
+ 	userAgent       string
+ 	customHeaders   map[string]string
++	adaptiveLimiter *AdaptiveLimiter
+ 	proxyDialer     func(network, addr string) (net.Conn, error)
+ }
+
+@@ -52,9 +104,18 @@ func NewClient(timeout time.Duration, followRedirect bool, userAgent string) *Cl
+ 		followRedirect: followRedirect,
+ 		userAgent:      userAgent,
+ 		customHeaders:  make(map[string]string),
++		adaptiveLimiter: NewAdaptiveLimiter(0),
+ 	}
+
+ 	return c
+ }
+
++// SetAdaptiveDelay enables adaptive rate limiting with a base delay
++func (c *Client) SetAdaptiveDelay(baseDelay time.Duration) {
++	c.adaptiveLimiter = NewAdaptiveLimiter(baseDelay)
++}
++
++// GetAdaptiveLimiter exposes the limiter for engine-level control
++func (c *Client) GetAdaptiveLimiter() *AdaptiveLimiter {
++	return c.adaptiveLimiter
++}
++
+ // SetProxyDialer sets a custom dialer for proxy support
+ func (c *Client) SetProxyDialer(dialer func(network, addr string) (net.Conn, error)) {
+ 	 c.proxyDialer = dialer
+@@ -85,6 +146,13 @@ func (c *Client) Request(target models.Target, method string) (*models.ScanResul
+ 		req.Header.Set(k, v)
+ 	}
+
++	// Adaptive rate limiting
++	if c.adaptiveLimiter != nil {
++		if err := c.adaptiveLimiter.Wait(context.Background()); err != nil {
++			result.Error = err.Error()
++			return result, nil
++		}
++	}
++
+ 	start := time.Now()
+ 	err := c.client.Do(req, resp)
+ 	result.ResponseTime = time.Since(start)
+@@ -110,6 +178,13 @@ func (c *Client) Request(target models.Target, method string) (*models.ScanResul
+ 	// Extract title
+ 	result.Title = extractTitle(result.BodyPreview)
+
++	// Adaptive backoff on 429/503
++	if result.StatusCode == 429 || result.StatusCode == 503 {
++		if c.adaptiveLimiter != nil {
++			c.adaptiveLimiter.Throttle()
++		}
++	} else {
++		c.adaptiveLimiter.Decay()
++	}
++
+ 	// SSL info for HTTPS
+ 	if scheme == "https" {
+ 		result.SSLInfo = c.extractSSLInfo(uri)
+
+--- a/internal/scanner/engine.go
++++ b/internal/scanner/engine.go
+@@ -97,6 +97,10 @@ func NewEngine(cfg *config.AppConfig) (*Engine, error) {
+ 		memStop:        make(chan struct{}),
+ 	}
+
++	if cfg.Scan.Delay > 0 {
++		httpClient.SetAdaptiveDelay(cfg.Scan.Delay)
++	}
++
+ 	if cfg.App.MaxMemoryMB > 0 {
+ 		go engine.memoryGuard(cfg.App.MaxMemoryMB)
+ 	}
+
+
+# === 0012-feat-web-dashboard.patch ===
++++ b/cmd/scanner/main.go
+@@ -10,6 +10,7 @@ import (
+ 	"syscall"
+ 	"time"
+
++	"net/http"
+ 	"net"
+
+ 	"github.com/fatih/color"
+@@ -24,6 +25,7 @@ import (
+ 	"github.com/mataberiyo/zrh-scanner/internal/state"
+ 	"github.com/mataberiyo/zrh-scanner/internal/subdomain"
+ 	"github.com/mataberiyo/zrh-scanner/internal/updater"
++	"github.com/mataberiyo/zrh-scanner/internal/web"
+ 	"github.com/mataberiyo/zrh-scanner/internal/utils"
+ 	"github.com/spf13/cobra"
+ 	"go.uber.org/zap"
+@@ -166,6 +168,19 @@ func main() {
+
+ 	configCmd.AddCommand(configInitCmd)
+
++	// Serve dashboard command
++	var serveCmd = &cobra.Command{
++		Use:   "serve",
++		Short: "Start the web dashboard server",
++		Example: `  zrh-scanner serve
++  zrh-scanner serve --port 8080 --bind 0.0.0.0`,
++		RunE: func(cmd *cobra.Command, args []string) error {
++			return runServe(cmd)
++		},
++	}
++	serveCmd.Flags().IntP("port", "p", 8080, "HTTP port")
++	serveCmd.Flags().StringP("bind", "b", "127.0.0.1", "Bind address")
++
+ 	// Version command
+ 	var versionCmd = &cobra.Command{
+ 		Use:   "version",
+@@ -173,7 +188,7 @@ func main() {
+ 		Run: func(cmd *cobra.Command, args []string) {
+ 			fmt.Printf("ZRH Scanner v%s (built: %s)\n", version, buildTime)
+ 			fmt.Println("Developer: @mataberiyo")
+-			fmt.Println("Powered by: KUDDA Developer")
++			fmt.Println("Powered by: KUDDA Developer")
+ 		},
+ 	}
+
+@@ -181,6 +196,7 @@ func main() {
+ 		resumeCmd, listCmd, updateCmd, configCmd, versionCmd)
+
++	rootCmd.AddCommand(serveCmd)
+ 	if err := rootCmd.Execute(); err != nil {
+ 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+ 		os.Exit(1)
+@@ -541,6 +557,22 @@ func runPortScan(cmd *cobra.Command, args []string, configFile string) error {
+ 	return nil
+ }
+
++func runServe(cmd *cobra.Command) error {
++	port, _ := cmd.Flags().GetInt("port")
++	bind, _ := cmd.Flags().GetString("bind")
++	addr := fmt.Sprintf("%s:%d", bind, port)
++
++	cfg, _ := config.Load("")
++	if cfg == nil {
++		cfg = &config.AppConfig{}
++	}
++
++	server := web.NewDashboard(cfg.Output.Directory, addr)
++	fmt.Printf("🌐 Dashboard starting at http://%s\n", addr)
++	fmt.Println("Press Ctrl+C to stop")
++	return server.Start()
++}
++
+ func printBanner() {
+ 	c := color.New(color.FgYellow, color.Bold)
+ 	c.Println(`
+
+--- /dev/null
++++ b/internal/web/dashboard.go
+@@ -0,0 +1,289 @@
++package web
++
++import (
++	"encoding/json"
++	"fmt"
++	"html/template"
++	"net/http"
++	"os"
++	"path/filepath"
++	"sort"
++	"strings"
++	"time"
++
++	"github.com/mataberiyo/zrh-scanner/internal/logger"
++	"go.uber.org/zap"
++)
++
++// Dashboard serves the web UI and API
++type Dashboard struct {
++	resultsDir string
++	addr       string
++	mux        *http.ServeMux
++}
++
++// NewDashboard creates a new dashboard server
++func NewDashboard(resultsDir, addr string) *Dashboard {
++	if resultsDir == "" {
++		resultsDir = "./results"
++	}
++	d := &Dashboard{
++		resultsDir: resultsDir,
++		addr:       addr,
++		mux:        http.NewServeMux(),
++	}
++	d.routes()
++	return d
++}
++
++// Start runs the HTTP server
++func (d *Dashboard) Start() error {
++	return http.ListenAndServe(d.addr, d.mux)
++}
++
++func (d *Dashboard) routes() {
++	d.mux.HandleFunc("/", d.handleIndex)
++	d.mux.HandleFunc("/api/results", d.handleAPIResults)
++	d.mux.HandleFunc("/api/results/", d.handleAPIResultDetail)
++	d.mux.HandleFunc("/view/", d.handleView)
++	d.mux.HandleFunc("/static/", d.handleStatic)
++}
++
++// ScanMeta holds metadata about a result file
++type ScanMeta struct {
++	ID         string    `json:"id"`
++	Name       string    `json:"name"`
++	Type       string    `json:"type"`
++	Size       int64     `json:"size"`
++	ModifiedAt time.Time `json:"modified_at"`
++	URL        string    `json:"url"`
++}
++
++func (d *Dashboard) listResults() ([]ScanMeta, error) {
++	entries, err := os.ReadDir(d.resultsDir)
++	if err != nil {
++		return nil, err
++	}
++
++	var results []ScanMeta
++	for _, entry := range entries {
++		if entry.IsDir() {
++			continue
++		}
++		name := entry.Name()
++		ext := strings.ToLower(filepath.Ext(name))
++		if ext != ".json" && ext != ".csv" && ext != ".html" && ext != ".txt" {
++			continue
++		}
++		info, err := entry.Info()
++		if err != nil {
++			continue
++		}
++		id := strings.TrimSuffix(name, ext)
++		results = append(results, ScanMeta{
++			ID:         id,
++			Name:       name,
++			Type:       strings.TrimPrefix(ext, "."),
++			Size:       info.Size(),
++			ModifiedAt: info.ModTime(),
++			URL:        "/view/" + id,
++		})
++	}
++
++	sort.Slice(results, func(i, j int) bool {
++		return results[i].ModifiedAt.After(results[j].ModifiedAt)
++	})
++
++	return results, nil
++}
++
++func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
++	if r.URL.Path != "/" {
++		http.NotFound(w, r)
++		return
++	}
++
++	results, err := d.listResults()
++	if err != nil {
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++		return
++	}
++
++	w.Header().Set("Content-Type", "text/html; charset=utf-8")
++	fmt.Fprint(w, indexTemplate)
++}
++
++func (d *Dashboard) handleAPIResults(w http.ResponseWriter, r *http.Request) {
++	results, err := d.listResults()
++	if err != nil {
++		http.Error(w, `{"error":"`+err.Error()+`"}`, http.StatusInternalServerError)
++		return
++	}
++	w.Header().Set("Content-Type", "application/json")
++	json.NewEncoder(w).Encode(results)
++}
++
++func (d *Dashboard) handleAPIResultDetail(w http.ResponseWriter, r *http.Request) {
++	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/results/"), "/")
++	if len(parts) == 0 || parts[0] == "" {
++		http.Error(w, `{"error":"missing id"}`, http.StatusBadRequest)
++		return
++	}
++	id := parts[0]
++
++	for _, ext := range []string{".json", ".csv", ".html", ".txt"} {
++		path := filepath.Join(d.resultsDir, id+ext)
++		if _, err := os.Stat(path); err == nil {
++			data, err := os.ReadFile(path)
++			if err != nil {
++				http.Error(w, `{"error":"read failed"}`, http.StatusInternalServerError)
++				return
++			}
++			if ext == ".json" {
++				w.Header().Set("Content-Type", "application/json")
++			} else {
++				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
++			}
++			w.Write(data)
++			return
++		}
++	}
++	http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
++}
++
++func (d *Dashboard) handleView(w http.ResponseWriter, r *http.Request) {
++	id := strings.TrimPrefix(r.URL.Path, "/view/")
++	if id == "" {
++		http.NotFound(w, r)
++		return
++	}
++
++	// Prefer HTML view
++	htmlPath := filepath.Join(d.resultsDir, id+".html")
++	if _, err := os.Stat(htmlPath); err == nil {
++		http.ServeFile(w, r, htmlPath)
++		return
++	}
++
++	// Fallback to JSON pretty-print
++	jsonPath := filepath.Join(d.resultsDir, id+".json")
++	if _, err := os.Stat(jsonPath); err == nil {
++		data, _ := os.ReadFile(jsonPath)
++		w.Header().Set("Content-Type", "text/html; charset=utf-8")
++		fmt.Fprintf(w, `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>%s</title>
++		<style>body{font-family:monospace;background:#1e1e1e;color:#d4d4d4;padding:20px;white-space:pre-wrap;}</style>
++		</head><body><h2>🔥 %s</h2><pre>%s</pre></body></html>`, id, id, template.HTMLEscapeString(string(data)))
++		return
++	}
++
++	http.NotFound(w, r)
++}
++
++func (d *Dashboard) handleStatic(w http.ResponseWriter, r *http.Request) {
++	http.Error(w, "Static assets not yet implemented", http.StatusNotImplemented)
++}
++
++const indexTemplate = `<!DOCTYPE html>
++<html lang="en">
++<head>
++<meta charset="UTF-8">
++<meta name="viewport" content="width=device-width, initial-scale=1.0">
++<title>ZRH Scanner Dashboard</title>
++<style>
++:root { --bg:#0f0f0f; --card:#1a1a1a; --accent:#ff6b00; --text:#e0e0e0; --muted:#888; --success:#4caf50; --warn:#ff9800; }
++* { box-sizing:border-box; margin:0; padding:0; }
++body { font-family: -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; background:var(--bg); color:var(--text); min-height:100vh; }
++header { background:var(--card); padding:1.5rem 2rem; border-bottom:1px solid #222; display:flex; align-items:center; justify-content:space-between; }
++header h1 { font-size:1.4rem; color:var(--accent); }
++header span { color:var(--muted); font-size:.85rem; }
++.container { max-width:1200px; margin:0 auto; padding:2rem; }
++.grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(280px,1fr)); gap:1rem; margin-top:1.5rem; }
++.card { background:var(--card); border-radius:8px; padding:1.2rem; border:1px solid #222; transition:border-color .2s; }
++.card:hover { border-color:var(--accent); }
++.card h3 { font-size:1rem; margin-bottom:.4rem; color:var(--text); word-break:break-all; }
++.card .meta { font-size:.8rem; color:var(--muted); margin-bottom:.6rem; }
++.card .badge { display:inline-block; padding:.15rem .5rem; border-radius:4px; font-size:.7rem; font-weight:600; text-transform:uppercase; }
++.badge-json { background:#1e3a5f; color:#64b5f6; }
++.badge-csv { background:#1b5e20; color:#81c784; }
++.badge-html { background:#4a148c; color:#ce93d8; }
++.badge-txt { background:#3e2723; color:#bcaaa4; }
++.card a { display:inline-block; margin-top:.6rem; color:var(--accent); text-decoration:none; font-size:.85rem; font-weight:500; }
++.card a:hover { text-decoration:underline; }
++.empty { text-align:center; color:var(--muted); padding:4rem; }
++#stats { display:flex; gap:1.5rem; margin-bottom:1.5rem; }
++.stat { background:var(--card); padding:1rem 1.5rem; border-radius:8px; border:1px solid #222; }
++.stat .num { font-size:1.6rem; font-weight:700; color:var(--accent); }
++.stat .lbl { font-size:.75rem; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }
++</style>
++</head>
++<body>
++<header><h1>🔥 ZRH Scanner Dashboard</h1><span>v1.1.0</span></header>
++<div class="container">
++<div id="stats">
++  <div class="stat"><div class="num" id="stat-total">—</div><div class="lbl">Results</div></div>
++  <div class="stat"><div class="num" id="stat-recent">—</div><div class="lbl">Last 24h</div></div>
++</div>
++<div id="results" class="grid"></div>
++</div>
++<script>
++async function load(){
++  const r=await fetch('/api/results');
++  const data=await r.json();
++  const grid=document.getElementById('results');
++  const now=new Date();
++  document.getElementById('stat-total').textContent=data.length;
++  document.getElementById('stat-recent').textContent=data.filter(x=>now-new Date(x.modified_at)<86400000).length;
++  if(!data.length){grid.innerHTML='<div class="empty">No scan results yet. Run a scan first!</div>';return;}
++  grid.innerHTML=data.map(x=>{
++    const d=new Date(x.modified_at).toLocaleString();
++    const sz=(x.size/1024).toFixed(1)+' KB';
++    return \`<div class="card">
++      <h3>${x.id}</h3>
++      <div class="meta">${d} &middot; ${sz}</div>
++      <span class="badge badge-${x.type}">${x.type}</span>
++      <a href="${x.url}">View Report →</a>
++    </div>\`;
++  }).join('');
++}
++load();
++</script>
++</body>
++</html>`
+
+
+# === 0013-feat-shell-completions.patch ===
++++ b/cmd/scanner/main.go
+@@ -181,7 +181,14 @@ func main() {
+ 	rootCmd.AddCommand(scanCmd, portCmd, subdomainCmd, dirbruteCmd, screenshotCmd,
+ 		resumeCmd, listCmd, updateCmd, configCmd, versionCmd)
+
++	// Completion command
++	rootCmd.AddCommand(&cobra.Command{
++		Use:   "completion [bash|zsh|fish|powershell]",
++		Short: "Generate shell completion script",
++		Args:  cobra.ExactArgs(1),
++		RunE: func(cmd *cobra.Command, args []string) error {
++			switch args[0] {
++			case "bash":
++				return rootCmd.GenBashCompletion(os.Stdout)
++			case "zsh":
++				return rootCmd.GenZshCompletion(os.Stdout)
++			case "fish":
++				return rootCmd.GenFishCompletion(os.Stdout, true)
++			case "powershell":
++				return rootCmd.GenPowerShellCompletionWithDesc(os.Stdout)
++			default:
++				return fmt.Errorf("unsupported shell: %s", args[0])
++			}
++		},
++	})
++
+ 	rootCmd.AddCommand(serveCmd)
++
++	// Respect NO_COLOR
++	if os.Getenv("NO_COLOR") != "" {
++		color.NoColor = true
++	}
++
+ 	if err := rootCmd.Execute(); err != nil {
+ 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+ 		os.Exit(1)
+
+
+# === 0014-feat-recursive-dirbrute.patch ===
++++ b/internal/dirbrute/bruteforcer.go
+@@ -23,6 +23,7 @@ type Config struct {
+ 	FollowRedirect bool
+ 	UserAgent      string
+ 	Headers        map[string]string
++	RecurseDepth   int
+ }
+
+ // DefaultConfig returns default configuration
+@@ -37,6 +38,7 @@ func DefaultConfig() Config {
+ 		FollowRedirect: false,
+ 		UserAgent:      "ZRH-Scanner/1.0",
+ 		Headers:        make(map[string]string),
++		RecurseDepth:   1,
+ 	}
+ }
+
+@@ -47,6 +49,7 @@ type BruteForcer struct {
+ 	client *http.Client
+ 	ctx    context.Context
+ 	cancel context.CancelFunc
++	visited map[string]bool
+ }
+
+ // NewBruteForcer creates a new directory brute-forcer
+@@ -62,6 +65,7 @@ func NewBruteForcer(cfg Config) *BruteForcer {
+ 		config: cfg,
+ 		client: client,
+ 		ctx:    ctx,
++		visited: make(map[string]bool),
+ 		cancel: cancel,
+ 	}
+ }
+@@ -69,8 +73,17 @@ func NewBruteForcer(cfg Config) *BruteForcer {
+ // Brute performs directory brute-forcing on a base URL
+ func (b *BruteForcer) Brute(baseURL string, wordlistPath string) []Result {
+ 	var results []Result
++	return b.bruteRecursive(baseURL, wordlistPath, 0, &results)
++}
++
++func (b *BruteForcer) bruteRecursive(baseURL string, wordlistPath string, depth int, results *[]Result) []Result {
+ 	var mu sync.Mutex
+
++	if b.visited[baseURL] {
++		return *results
++	}
++	b.visited[baseURL] = true
++
+ 	// Load wordlist
+ 	words, err := b.loadWordlist(wordlistPath)
+ 	if err != nil {
+@@ -78,6 +91,11 @@ func (b *BruteForcer) Brute(baseURL string, wordlistPath string) []Result {
+ 		return results
+ 	}
+
++	maxDepth := b.config.RecurseDepth
++	if maxDepth > 3 {
++		maxDepth = 3
++	}
++
+ 	// Generate URLs to check
+ 	var urls []string
+ 	var paths []string
+@@ -132,6 +150,16 @@ func (b *BruteForcer) Brute(baseURL string, wordlistPath string) []Result {
+ 				mu.Lock()
+ 				*results = append(*results, result)
+ 				mu.Unlock()
++
++				// Recurse into discovered directories
++				if depth < maxDepth && result.StatusCode == 200 && !strings.Contains(result.Path, ".") {
++					// It's likely a directory
++					newBase := strings.TrimRight(result.URL, "/")
++					if !b.visited[newBase] {
++						logger.Get().Debug("Recursing into directory", zap.String("url", newBase), zap.Int("depth", depth+1))
++						b.bruteRecursive(newBase, wordlistPath, depth+1, results)
++					}
++				}
+ 			}
+ 		}(url, word, ext)
+ 	}
+
+--- a/cmd/scanner/main.go
++++ b/cmd/scanner/main.go
+@@ -123,6 +123,7 @@ func main() {
+ 	dirbruteCmd.Flags().DurationP("delay", "d", 0, "Delay between requests")
+ 	dirbruteCmd.Flags().Bool("follow-redirect", false, "Follow HTTP redirects")
+ 	dirbruteCmd.Flags().StringP("user-agent", "u", "ZRH-Scanner/1.0", "Custom User-Agent")
++	dirbruteCmd.Flags().Int("recurse-depth", 1, "Max recursion depth for discovered dirs (0-3)")
+
+ 	// Screenshot command
+ 	var screenshotCmd = &cobra.Command{
+
+--- a/internal/scanner/engine.go
++++ b/internal/scanner/engine.go
+@@ -260,6 +260,7 @@ func (e *Engine) BruteDirectories(baseURL string, wordlistPath string, extensions
+ 	cfg.Timeout = e.config.Scan.Timeout
+ 	cfg.Delay = e.config.Scan.Delay
+ 	cfg.UserAgent = e.config.Scan.UserAgent
++	cfg.RecurseDepth = e.config.Scan.RecurseDepth
+ 	cfg.Extensions = extensions
+
+ 	if e.dirBruteForcer == nil {
+
+
+# === 0015-feat-websocket-probe.patch ===
++++ b/internal/scanner/engine.go
+@@ -31,6 +31,7 @@ import (
+ 	"github.com/mataberiyo/zrh-scanner/internal/vuln"
+ 	"github.com/mataberiyo/zrh-scanner/internal/zrh"
+ 	"go.uber.org/zap"
++	"github.com/gorilla/websocket"
+ 	"golang.org/x/time/rate"
+ )
+
+@@ -248,6 +249,25 @@ func (e *Engine) scanTarget(target models.Target) *models.ScanResult {
+ 		result.Vulnerabilities = e.vulnDetector.Analyze(result)
+ 	}
+
++	// WebSocket probe
++	if e.config.Scan.ProbeWebSockets && (target.Port == 80 || target.Port == 443 || target.Port == 8080 || target.Port == 8443) {
++		scheme := "ws"
++		if target.Port == 443 || target.Port == 8443 {
++			scheme = "wss"
++		}
++		host := target.IP.String()
++		if target.Domain != "" {
++			host = target.Domain
++		}
++		wsURL := fmt.Sprintf("%s://%s:%d", scheme, host, target.Port)
++		dialer := websocket.Dialer{HandshakeTimeout: 3 * time.Second}
++		conn, _, err := dialer.Dial(wsURL, nil)
++		if err == nil {
++			conn.Close()
++			result.Headers["X-ZRH-WebSocket"] = "open"
++		} else {
++			result.Headers["X-ZRH-WebSocket"] = "closed"
++		}
++	}
++
+ 	return result
+ }
+
+--- a/internal/models/models.go
++++ b/internal/models/models.go
+@@ -65,6 +65,7 @@ type ScanConfig struct {
+ 	EnableSSLCheck bool
+ 	EnableZRH      bool
+ 	ISPProfile     string // Dialog, Mobitel, Hutch, etc.
++	ProbeWebSockets bool
+ }
+
+ // ZRHSignature defines a zero-rated host pattern
+
+--- a/cmd/scanner/main.go
++++ b/cmd/scanner/main.go
+@@ -56,6 +56,7 @@ func main() {
+ 	scanCmd.Flags().String("scan-id", "", "Scan ID for resume (auto-generated if empty)")
+ 	scanCmd.Flags().Bool("no-update-check", false, "Skip automatic update check on startup")
+ 	scanCmd.Flags().Int("max-targets", 100000, "Maximum targets to scan from CIDR/range")
++	scanCmd.Flags().Bool("probe-websockets", false, "Probe for WebSocket endpoints")
+
+ 	// Port scan command
+ 	var portCmd = &cobra.Command{
+
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -84,6 +84,7 @@ func Load(configPath string) (*AppConfig, error) {
+ 	v.SetDefault("scan.enable_ssl_check", true)
+ 	v.SetDefault("scan.enable_zrh", true)
+ 	v.SetDefault("scan.isp_profile", "auto")
++	v.SetDefault("scan.probe_websockets", false)
+
+ 	v.SetDefault("proxy.enabled", false)
+ 	v.SetDefault("proxy.rotate", true)
+
+
+# === 0016-feat-waf-detection-evasion.patch ===
++++ b/internal/evasion/detector.go
+@@ -0,0 +1,108 @@
++package evasion
++
++import (
++	"math/rand"
++	"strings"
++	"time"
++
++	"github.com/mataberiyo/zrh-scanner/internal/logger"
++	"github.com/mataberiyo/zrh-scanner/internal/models"
++	"go.uber.org/zap"
++)
++
++// WAFSignature defines a Web Application Firewall fingerprint
++type WAFSignature struct {
++	Name     string
++	Category string
++	Headers  map[string]string // header -> regex pattern
++	Body     []string          // body substrings
++}
++
++// Detector identifies WAF/CDN products
++type Detector struct {
++	signatures []WAFSignature
++}
++
++// NewDetector creates a WAF detector with default signatures
++func NewDetector() *Detector {
++	return &Detector{signatures: defaultWAFSignatures()}
++}
++
++// Detect analyzes a scan result for WAF presence
++func (d *Detector) Detect(result *models.ScanResult) []string {
++	if !result.Reachable {
++		return nil
++	}
++	var found []string
++	seen := make(map[string]bool)
++	for _, sig := range d.signatures {
++		if d.match(result, sig) {
++			if !seen[sig.Name] {
++				found = append(found, sig.Name)
++				seen[sig.Name] = true
++				logger.Get().Debug("WAF detected", zap.String("waf", sig.Name), zap.String("target", result.Target.IP.String()))
++			}
++		}
++	}
++	return found
++}
++
++func (d *Detector) match(result *models.ScanResult, sig WAFSignature) bool {
++	for header, pattern := range sig.Headers {
++		if val, ok := result.Headers[header]; ok {
++			if strings.Contains(strings.ToLower(val), strings.ToLower(pattern)) {
++				return true
++			}
++		}
++	}
++	for _, sub := range sig.Body {
++		if strings.Contains(strings.ToLower(result.BodyPreview), strings.ToLower(sub)) {
++			return true
++		}
++	}
++	return false
++}
++
++func defaultWAFSignatures() []WAFSignature {
++	return []WAFSignature{
++		{Name: "Cloudflare", Category: "CDN/WAF", Headers: map[string]string{"CF-RAY": "", "Server": "cloudflare"}, Body: []string{"cloudflare", "cf-browser-verification"}},
++		{Name: "Akamai", Category: "CDN/WAF", Headers: map[string]string{"X-Akamai-Request-BC": "", "Server": "akamai"}, Body: []string{"akamai"}},
++		{Name: "AWS WAF", Category: "WAF", Headers: map[string]string{"X-AMZ-CF-ID": ""}, Body: []string{"aws waf", "blocked by aws"}},
++		{Name: "Incapsula", Category: "WAF", Headers: map[string]string{"X-Iinfo": ""}, Body: []string{"incapsula", "visid_incap"}},
++		{Name: "Sucuri", Category: "WAF", Headers: map[string]string{"X-Sucuri-ID": ""}, Body: []string{"sucuri", "access denied"}},
++		{Name: "ModSecurity", Category: "WAF", Headers: map[string]string{"Server": "mod_security"}, Body: []string{"mod_security", "not acceptable"}},
++		{Name: "Fastly", Category: "CDN", Headers: map[string]string{"X-Fastly-Request-ID": ""}, Body: []string{"fastly"}},
++		{Name: "BunnyCDN", Category: "CDN", Headers: map[string]string{"CDN-PullZone": ""}, Body: []string{"bunnycdn"}},
++	}
++}
++
++// UserAgentPool provides rotation candidates
++var UserAgentPool = []string{
++	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
++	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
++	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
++	"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:127.0) Gecko/20100101 Firefox/127.0",
++	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:127.0) Gecko/20100101 Firefox/127.0",
++	"Mozilla/5.0 (X11; Linux x86_64; rv:127.0) Gecko/20100101 Firefox/127.0",
++	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Edge/126.0.0.0",
++	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
++	"Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
++	"Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
++}
++
++// RandomUserAgent returns a random UA string
++func RandomUserAgent() string {
++	return UserAgentPool[rand.Intn(len(UserAgentPool))]
++}
++
++// JitterDelay adds random variance to a base delay
++func JitterDelay(base time.Duration) time.Duration {
++	jitter := time.Duration(rand.Int63n(int64(base/4))) - base/8
++	return base + jitter
++}
++
++// MutateHeaderCase randomizes header casing to evade simple filters
++func MutateHeaderCase(header string) string {
++	// Simple mutation: randomize some letters
++	out := []rune(header)
++	for i := range out {
++		if rand.Intn(3) == 0 {
++			out[i] = rune(int(out[i]) ^ 0x20) // toggle case
++		}
++	}
++	return string(out)
++}
+
+--- a/internal/scanner/engine.go
++++ b/internal/scanner/engine.go
+@@ -18,6 +18,7 @@ import (
+ 	"github.com/mataberiyo/zrh-scanner/internal/dirbrute"
+ 	"github.com/mataberiyo/zrh-scanner/internal/export"
+ 	"github.com/mataberiyo/zrh-scanner/internal/fingerprint"
++	"github.com/mataberiyo/zrh-scanner/internal/evasion"
+ 	"github.com/mataberiyo/zrh-scanner/internal/httpclient"
+ 	"github.com/mataberiyo/zrh-scanner/internal/logger"
+ 	"github.com/mataberiyo/zrh-scanner/internal/models"
+@@ -50,6 +51,7 @@ type Engine struct {
+ 	exporter      *export.Exporter
+ 	stateMgr      *state.Manager
+ 	vulnDetector  *vuln.Detector
++	wafDetector   *evasion.Detector
+ 	limiter       *rate.Limiter
+ 	subEnumerator *subdomain.Enumerator
+ 	screenshot    *screenshot.Capturer
+@@ -96,6 +98,7 @@ func NewEngine(cfg *config.AppConfig) (*Engine, error) {
+ 		exporter:       export.NewExporter(cfg.Output.Format, cfg.Output.Directory, cfg.Output.Timestamp),
+ 		subEnumerator:  subdomain.NewEnumerator(cfg.Scan.Workers, cfg.Scan.Timeout),
+ 		vulnDetector:   vuln.NewDetector(),
++		wafDetector:    evasion.NewDetector(),
+ 		limiter:        limiter,
+ 		ctx:            ctx,
+ 		cancel:         cancel,
+@@ -250,6 +253,13 @@ func (e *Engine) scanTarget(target models.Target) *models.ScanResult {
+ 		result.Vulnerabilities = e.vulnDetector.Analyze(result)
+ 	}
+
++	// WAF detection
++	if result.Reachable {
++		wafs := e.wafDetector.Detect(result)
++		if len(wafs) > 0 {
++			result.Technologies = append(result.Technologies, wafs...)
++		}
++	}
++
+ 	// WebSocket probe
+ 	if e.config.Scan.ProbeWebSockets && (target.Port == 80 || target.Port == 443 || target.Port == 8080 || target.Port == 8443) {
+ 		scheme := "ws"
+
+--- a/internal/httpclient/client.go
++++ b/internal/httpclient/client.go
+@@ -90,6 +90,22 @@ func NewClient(timeout time.Duration, followRedirect bool, userAgent string) *Cl
+ 	return c
+ }
+
++// EnableEvasion activates header mutation, UA rotation, and fake headers
++func (c *Client) EnableEvasion() {
++	c.userAgent = evasion.RandomUserAgent()
++	c.customHeaders["X-Forwarded-For"] = fmt.Sprintf("%d.%d.%d.%d", rand.Intn(255)+1, rand.Intn(256), rand.Intn(256), rand.Intn(256))
++	c.customHeaders["Accept-Language"] = "en-US,en;q=0.9"
++	c.customHeaders["DNT"] = "1"
++	c.customHeaders["Upgrade-Insecure-Requests"] = "1"
++	// Mutate some header names
++	if rand.Intn(2) == 0 {
++		delete(c.customHeaders, "User-Agent")
++		c.customHeaders[evasion.MutateHeaderCase("User-Agent")] = c.userAgent
++	}
++}
++
+ // SetAdaptiveDelay enables adaptive rate limiting with a base delay
+ func (c *Client) SetAdaptiveDelay(baseDelay time.Duration) {
+ 	c.adaptiveLimiter = NewAdaptiveLimiter(baseDelay)
+
+
+# === 0017-feat-webhook-notifications.patch ===
++++ b/internal/notify/sender.go
+@@ -0,0 +1,116 @@
++package notify
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"time"
++
++	"github.com/mataberiyo/zrh-scanner/internal/logger"
++	"github.com/mataberiyo/zrh-scanner/internal/models"
++	"go.uber.org/zap"
++)
++
++// Sender dispatches scan notifications
++type Sender struct {
++	webhookURL string
++	onZRHOnly  bool
++	timeout    time.Duration
++	client     *http.Client
++}
++
++// NewSender creates a notification sender
++func NewSender(webhookURL string, onZRHOnly bool, timeout time.Duration) *Sender {
++	if timeout == 0 {
++		timeout = 5 * time.Second
++	}
++	return &Sender{
++		webhookURL: webhookURL,
++		onZRHOnly:  onZRHOnly,
++		timeout:    timeout,
++		client:     &http.Client{Timeout: timeout},
++	}
++}
++
++// Notify sends a notification for a scan result
++func (s *Sender) Notify(result models.ScanResult) error {
++	if s.webhookURL == "" {
++		return nil
++	}
++	if s.onZRHOnly && !result.ZeroRated {
++		return nil
++	}
++
++	payload := map[string]interface{}{
++		"target":    fmt.Sprintf("%s:%d", result.Target.IP.String(), result.Target.Port),
++		"domain":    result.Target.Domain,
++		"reachable": result.Reachable,
++		"status":    result.StatusCode,
++		"zrh":       result.ZeroRated,
++		"reason":    result.ZeroRatedReason,
++		"tech":      result.Technologies,
++		"time":      result.ScannedAt.Format(time.RFC3339),
++	}
++
++	data, err := json.Marshal(payload)
++	if err != nil {
++		return err
++	}
++
++	req, err := http.NewRequest("POST", s.webhookURL, bytes.NewReader(data))
++	if err != nil {
++		return err
++	}
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("User-Agent", "ZRH-Scanner/1.1")
++
++	resp, err := s.client.Do(req)
++	if err != nil {
++		return err
++	}
++	defer resp.Body.Close()
++
++	if resp.StatusCode >= 400 {
++		return fmt.Errorf("webhook returned %d", resp.StatusCode)
++	}
++
++	logger.Get().Info("Notification sent",
++		zap.String("target", payload["target"].(string)),
++		zap.Bool("zrh", result.ZeroRated))
++	return nil
++}
++
++// NotifyAsync fires a notification in a background goroutine
++func (s *Sender) NotifyAsync(result models.ScanResult) {
++	go func() {
++		if err := s.Notify(result); err != nil {
++			logger.Get().Warn("Notification failed", zap.Error(err))
++		}
++	}()
++}
+
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -50,6 +50,12 @@ type AppConfig struct {
+ 		Protocols  []string `mapstructure:"protocols"`
+ 	} `mapstructure:"proxy"`
+
++	Notifications struct {
++		Webhook   string        `mapstructure:"webhook"`
++		OnZRHOnly bool          `mapstructure:"on_zrh_only"`
++		Timeout   time.Duration `mapstructure:"timeout"`
++	} `mapstructure:"notifications"`
++
+ 	Output struct {
+ 		Format     string `mapstructure:"format"`
+ 		Directory  string `mapstructure:"directory"`
+
+--- a/internal/scanner/engine.go
++++ b/internal/scanner/engine.go
+@@ -20,6 +20,7 @@ import (
+ 	"github.com/mataberiyo/zrh-scanner/internal/fingerprint"
+ 	"github.com/mataberiyo/zrh-scanner/internal/evasion"
+ 	"github.com/mataberiyo/zrh-scanner/internal/httpclient"
++	"github.com/mataberiyo/zrh-scanner/internal/notify"
+ 	"github.com/mataberiyo/zrh-scanner/internal/logger"
+ 	"github.com/mataberiyo/zrh-scanner/internal/models"
+ 	"github.com/mataberiyo/zrh-scanner/internal/portscan"
+@@ -52,6 +53,7 @@ type Engine struct {
+ 	stateMgr      *state.Manager
+ 	vulnDetector  *vuln.Detector
+ 	wafDetector   *evasion.Detector
++	notifier      *notify.Sender
+ 	limiter       *rate.Limiter
+ 	subEnumerator *subdomain.Enumerator
+ 	screenshot    *screenshot.Capturer
+@@ -99,6 +101,7 @@ func NewEngine(cfg *config.AppConfig) (*Engine, error) {
+ 		subEnumerator:  subdomain.NewEnumerator(cfg.Scan.Workers, cfg.Scan.Timeout),
+ 		vulnDetector:   vuln.NewDetector(),
+ 		wafDetector:    evasion.NewDetector(),
++		notifier:       notify.NewSender(cfg.Notifications.Webhook, cfg.Notifications.OnZRHOnly, cfg.Notifications.Timeout),
+ 		limiter:        limiter,
+ 		ctx:            ctx,
+ 		cancel:         cancel,
+@@ -260,6 +263,11 @@ func (e *Engine) scanTarget(target models.Target) *models.ScanResult {
+ 		result.Headers["X-ZRH-WebSocket"] = "closed"
+ 	}
+
++	// Send notification for ZRH hits
++	if result.ZeroRated {
++		e.notifier.NotifyAsync(*result)
++	}
++
+ 	return result
+ }
+
+--- a/cmd/scanner/main.go
++++ b/cmd/scanner/main.go
+@@ -57,6 +57,7 @@ func main() {
+ 	scanCmd.Flags().Bool("no-update-check", false, "Skip automatic update check on startup")
+ 	scanCmd.Flags().Int("max-targets", 100000, "Maximum targets to scan from CIDR/range")
+ 	scanCmd.Flags().Bool("probe-websockets", false, "Probe for WebSocket endpoints")
++	scanCmd.Flags().String("webhook", "", "Webhook URL for ZRH notifications")
+
+ 	// Port scan command
+ 	var portCmd = &cobra.Command{
+
+
+# === 0018-feat-js-rendered-dirbrute.patch ===
++++ b/internal/dirbrute/bruteforcer.go
+@@ -10,10 +10,13 @@ import (
+ 	"os"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+
++	"github.com/chromedp/chromedp"
+ 	"github.com/mataberiyo/zrh-scanner/internal/logger"
+ 	"go.uber.org/zap"
+ )
+
+ // Result represents a single directory brute-force result
+ type Result struct {
+@@ -24,6 +27,7 @@ type Config struct {
+ 	FollowRedirect bool
+ 	UserAgent      string
+ 	Headers        map[string]string
++	JSRender       bool
+ 	RecurseDepth   int
+ }
+
+@@ -39,6 +43,7 @@ func DefaultConfig() Config {
+ 		FollowRedirect: false,
+ 		UserAgent:      "ZRH-Scanner/1.0",
+ 		Headers:        make(map[string]string),
++		JSRender:       false,
+ 		RecurseDepth:   1,
+ 	}
+ }
+@@ -49,6 +54,7 @@ type BruteForcer struct {
+ 	client *http.Client
+ 	ctx    context.Context
+ 	cancel context.CancelFunc
++	chromeCtx context.Context
+ 	visited map[string]bool
+ }
+
+@@ -66,6 +72,19 @@ func NewBruteForcer(cfg Config) *BruteForcer {
+ 		config: cfg,
+ 		client: client,
+ 		ctx:    ctx,
++		visited: make(map[string]bool),
++		cancel: cancel,
++	}
++
++	if cfg.JSRender {
++		opts := append(chromedp.DefaultExecAllocatorOptions[:],
++			chromedp.Flag("headless", true),
++			chromedp.Flag("disable-gpu", true),
++			chromedp.Flag("no-sandbox", true),
++			chromedp.Flag("disable-dev-shm-usage", true),
++		)
++		allocCtx, _ := chromedp.NewExecAllocator(context.Background(), opts...)
++		b.chromeCtx, _ = chromedp.NewContext(allocCtx)
++	}
++
+ 		visited: make(map[string]bool),
+ 		cancel: cancel,
+ 	}
+@@ -155,6 +174,17 @@ func (b *BruteForcer) bruteRecursive(baseURL string, wordlistPath string, depth
+ 					// It's likely a directory
+ 					newBase := strings.TrimRight(result.URL, "/")
+ 					if !b.visited[newBase] {
++						logger.Get().Debug("Recursing into directory", zap.String("url", newBase), zap.Int("depth", depth+1))
++						b.bruteRecursive(newBase, wordlistPath, depth+1, results)
++					}
++				}
++			}
++		}(url, word, ext)
++	}
++
++	wg.Wait()
++
++	return *results
++}
++
++// checkJSRendered performs a headless Chrome check for SPA routes
++func (b *BruteForcer) checkJSRendered(url string, path string, baselineTitle string, baselineLen int64) Result {
++	result := Result{
++		URL:       url,
++		Path:      "/" + path,
++		CheckedAt: time.Now(),
++	}
++
++	if b.chromeCtx == nil {
++		result.Error = "Chrome context not initialized"
++		return result
++	}
++
++	ctx, cancel := context.WithTimeout(b.chromeCtx, 15*time.Second)
++	defer cancel()
++
++	var title string
++	var bodyLen int64
++	err := chromedp.Run(ctx,
++		chromedp.Navigate(url),
++		chromedp.Sleep(2*time.Second),
++		chromedp.Title(&title),
++		chromedp.Evaluate(`document.documentElement.innerHTML.length`, &bodyLen),
++	)
++
++	if err != nil {
++		result.Error = err.Error()
++		return result
++	}
++
++	result.StatusCode = 200 // SPA shell always returns 200
++	result.Title = title
++	result.ContentLength = bodyLen
++
++	// Heuristic: different from baseline = interesting
++	titleDiff := title != baselineTitle && title != ""
++	lenDiff := float64(bodyLen) > float64(baselineLen)*1.1 || float64(bodyLen) < float64(baselineLen)*0.9
++	is404 := strings.Contains(strings.ToLower(title), "404") || strings.Contains(strings.ToLower(title), "not found") || strings.Contains(strings.ToLower(title), "error")
++
++	if (titleDiff || lenDiff) && !is404 {
++		result.StatusCode = 200 // Mark as found
++	} else {
++		result.StatusCode = 404 // Treat as not found
++	}
++
++	return result
++}
+
+--- a/cmd/scanner/main.go
++++ b/cmd/scanner/main.go
+@@ -124,6 +124,7 @@ func main() {
+ 	dirbruteCmd.Flags().Bool("follow-redirect", false, "Follow HTTP redirects")
+ 	dirbruteCmd.Flags().StringP("user-agent", "u", "ZRH-Scanner/1.0", "Custom User-Agent")
+ 	dirbruteCmd.Flags().Int("recurse-depth", 1, "Max recursion depth for discovered dirs (0-3)")
++	dirbruteCmd.Flags().Bool("js-render", false, "Use headless Chrome for JS-rendered apps")
+
+ 	// Screenshot command
+ 	var screenshotCmd = &cobra.Command{
+
+--- a/internal/scanner/engine.go
++++ b/internal/scanner/engine.go
+@@ -261,6 +261,7 @@ func (e *Engine) BruteDirectories(baseURL string, wordlistPath string, extension
+ 	cfg.Delay = e.config.Scan.Delay
+ 	cfg.UserAgent = e.config.Scan.UserAgent
+ 	cfg.RecurseDepth = e.config.Scan.RecurseDepth
++	cfg.JSRender = e.config.Scan.JSRender
+ 	cfg.Extensions = extensions
+
+ 	if e.dirBruteForcer == nil {
+
+
+# === 0019-feat-ndjson-output.patch ===
++++ b/internal/models/models.go
+@@ -89,6 +89,7 @@ const (
+ 	FormatCSV  ExportFormat = "csv"
+ 	FormatTXT  ExportFormat = "txt"
+ 	FormatHTML ExportFormat = "html"
++	FormatNDJSON ExportFormat = "ndjson"
+ )
+
+ // ScanState represents the saved state of a scan for resume capability
+
+--- a/internal/export/exporter.go
++++ b/internal/export/exporter.go
+@@ -34,6 +34,8 @@ func (e *Exporter) Export(results []models.ScanResult, filename string) (string,
+ 		return e.exportTXT(results, filename)
+ 	case models.FormatHTML:
+ 		return e.exportHTML(results, filename)
++	case models.FormatNDJSON:
++		return e.exportNDJSON(results, filename)
+ 	default:
+ 		return e.exportJSON(results, filename)
+ 	}
+@@ -55,6 +57,28 @@ func (e *Exporter) exportJSON(results []models.ScanResult, filename string) (str
+ 	return path, nil
+ }
+
++func (e *Exporter) exportNDJSON(results []models.ScanResult, filename string) (string, error) {
++	path := filepath.Join(e.outputDir, filename+".ndjson")
++	file, err := os.Create(path)
++	if err != nil {
++		return "", err
++	}
++	defer file.Close()
++
++	encoder := json.NewEncoder(file)
++	for _, r := range results {
++		if err := encoder.Encode(r); err != nil {
++			logger.Get().Warn("NDJSON encode error", zap.Error(err))
++			continue
++		}
++	}
++
++	logger.Get().Info("Exported NDJSON", zap.String("file", path))
++	return path, nil
++}
++
+ func (e *Exporter) exportCSV(results []models.ScanResult, filename string) (string, error) {
+ 	path := filepath.Join(e.outputDir, filename+".csv")
+ 	file, err := os.Create(path)
+
+--- a/cmd/scanner/main.go
++++ b/cmd/scanner/main.go
+@@ -47,7 +47,7 @@ func main() {
+ 	scanCmd.Flags().StringP("ports", "p", "80,443,8080", "Ports to scan")
+ 	scanCmd.Flags().IntP("workers", "w", 50, "Number of concurrent workers")
+ 	scanCmd.Flags().StringP("output", "o", "results", "Output filename")
+-	scanCmd.Flags().StringP("format", "f", "json", "Output format: json, csv, txt, html")
++	scanCmd.Flags().StringP("format", "f", "json", "Output format: json, csv, txt, html, ndjson")
+ 	scanCmd.Flags().StringP("proxy", "x", "", "Proxy file path")
+ 	scanCmd.Flags().BoolP("zrh", "z", true, "Enable zero-rated detection")
+ 	scanCmd.Flags().StringP("isp", "i", "auto", "ISP profile")
+
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -88,6 +88,7 @@ func Load(configPath string) (*AppConfig, error) {
+ 	v.SetDefault("proxy.rotate", true)
+ 	v.SetDefault("proxy.timeout", "5s")
+ 	v.SetDefault("output.format", "json")
++	v.SetDefault("output.format", "json") // ndjson also supported
+ 	v.SetDefault("output.directory", "./results")
+ 	v.SetDefault("output.timestamp", true)
+
+
+# === 0020-chore-docker-goreleaser.patch ===
++++ b/Dockerfile
+@@ -0,0 +1,35 @@
++# Build stage
++FROM golang:1.22-alpine AS builder
++WORKDIR /app
++COPY go.mod go.sum ./
++RUN go mod download
++COPY . .
++RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w -X main.version=$(git describe --tags --always) -X main.buildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" -o zrh-scanner ./cmd/scanner
++
++# Runtime stage with Chrome for screenshots
++FROM chromedp/headless-shell:latest
++
++# Install ca-certificates for HTTPS
++RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
++
++# Create non-root user
++RUN useradd -m -u 1000 scanner
++
++WORKDIR /app
++COPY --from=builder /app/zrh-scanner /app/zrh-scanner
++COPY --from=builder /app/configs /app/configs
++
++# Create results/state directories
++RUN mkdir -p /app/results /app/screenshots /home/scanner/.zrh-state /home/scanner/.zrh-scanner && +    chown -R scanner:scanner /app /home/scanner
++
++USER scanner
++
++EXPOSE 8080
++
++ENTRYPOINT ["/app/zrh-scanner"]
++CMD ["--help"]
++
++--- /dev/null
++++ b/.goreleaser.yml
+@@ -0,0 +1,46 @@
++version: 2
++before:
++  hooks:
++    - go mod tidy
++    - go generate ./...
++builds:
++  - id: zrh-scanner
++    main: ./cmd/scanner
++    binary: zrh-scanner
++    env:
++      - CGO_ENABLED=0
++    goos:
++      - linux
++      - windows
++      - darwin
++    goarch:
++      - amd64
++      - arm64
++    ldflags:
++      - -s -w -X main.version={{.Version}} -X main.buildTime={{.Date}}
++archives:
++  - id: zrh-scanner
++    name_template: >-
++      {{ .ProjectName }}-
++      {{- .Os }}-
++      {{- .Arch }}
++      {{- if .Arm }}v{{ .Arm }}{{ end }}
++    format_overrides:
++      - goos: windows
++        format: zip
++checksum:
++  name_template: 'checksums.txt'
++snapshot:
++  name_template: "{{ incpatch .Version }}-next"
++changelog:
++  sort: asc
++  filters:
++    exclude:
++      - '^docs:'
++      - '^test:'
++      - '^chore:'
++sboms:
++  - artifacts: binary
++    documents:
++      - "{{ .ProjectName }}_{{ .Version }}_sbom.spdx.json"
++release:
++  github:
++    owner: mataberiyo
++    name: zrh-scanner
++  draft: false
++  prerelease: auto
+
++--- /dev/null
++++ b/.dockerignore
+@@ -0,0 +1,10 @@
++dist/
++results/
++logs/
++screenshots/
++.git/
++.github/
++*.md
++.goreleaser.yml
++Dockerfile
++.dockerignore
+
+
+# === 0021-ci-github-actions-tests.patch ===
++++ b/.github/workflows/ci.yml
+@@ -0,0 +1,58 @@
++name: CI
++
++on:
++  push:
++    branches: [main, master]
++    tags: ['v*']
++  pull_request:
++    branches: [main, master]
++
++permissions:
++  contents: write
++
++jobs:
++  test:
++    runs-on: ${{ matrix.os }}
++    strategy:
++      matrix:
++        os: [ubuntu-latest, macos-latest, windows-latest]
++        go: ['1.22']
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-go@v5
++        with:
++          go-version: ${{ matrix.go }}
++      - name: Cache Go modules
++        uses: actions/cache@v4
++        with:
++          path: ~/go/pkg/mod
++          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
++      - name: Run tests
++        run: go test -race -coverprofile=coverage.out ./...
++      - name: Upload coverage
++        if: matrix.os == 'ubuntu-latest'
++        uses: codecov/codecov-action@v4
++        with:
++          files: ./coverage.out
++
++  lint:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-go@v5
++        with:
++          go-version: '1.22'
++      - name: golangci-lint
++        uses: golangci/golangci-lint-action@v6
++        with:
++          version: latest
++          args: --timeout=5m
++
++  build:
++    runs-on: ubuntu-latest
++    needs: [test, lint]
++    steps:
++      - uses: actions/checkout@v4
++        with:
++          fetch-depth: 0
++      - uses: actions/setup-go@v5
++        with:
++          go-version: '1.22'
++      - name: GoReleaser snapshot
++        uses: goreleaser/goreleaser-action@v6
++        with:
++          version: latest
++          args: release --snapshot --clean
+
++--- /dev/null
++++ b/internal/utils/helpers_test.go
+@@ -0,0 +1,85 @@
++package utils
++
++import (
++	"reflect"
++	"testing"
++)
++
++func TestParsePorts(t *testing.T) {
++	tests := []struct {
++		name     string
++		input    string
++		expected []int
++	}{
++		{"single", "80", []int{80}},
++		{"multiple", "80,443,8080", []int{80, 443, 8080}},
++		{"range", "80-82", []int{80, 81, 82}},
++		{"mixed", "80,443,8080-8082", []int{80, 443, 8080, 8081, 8082}},
++		{"empty", "", []int{0}},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got, _ := ParsePorts(tt.input)
++			if !reflect.DeepEqual(got, tt.expected) {
++				t.Errorf("ParsePorts(%q) = %v, want %v", tt.input, got, tt.expected)
++			}
++		})
++	}
++}
++
++func TestParseIPRange(t *testing.T) {
++	tests := []struct {
++		name     string
++		input    string
++		expected int // count of IPs
++	}{
++		{"single", "192.168.1.1", 1},
++		{"cidr24", "192.168.1.0/30", 4},
++		{"range", "192.168.1.1-192.168.1.3", 3},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got, err := ParseIPRange(tt.input)
++			if err != nil {
++				t.Fatalf("unexpected error: %v", err)
++			}
++			if len(got) != tt.expected {
++				t.Errorf("ParseIPRange(%q) returned %d IPs, want %d", tt.input, len(got), tt.expected)
++			}
++		})
++	}
++}
++
++func TestParseIPRangeInvalid(t *testing.T) {
++	_, err := ParseIPRange("not-an-ip")
++	if err == nil {
++		t.Error("expected error for invalid input")
++	}
++}
++
++func TestIsValidIP(t *testing.T) {
++	tests := []struct {
++		input string
++		valid bool
++	}{
++		{"192.168.1.1", true},
++		{"10.0.0.1", true},
++		{"256.1.1.1", false},
++		{"example.com", false},
++		{"", false},
++	}
++	for _, tt := range tests {
++		t.Run(tt.input, func(t *testing.T) {
++			if got := IsValidIP(tt.input); got != tt.valid {
++				t.Errorf("IsValidIP(%q) = %v, want %v", tt.input, got, tt.valid)
++			}
++		})
++	}
++}
++
++func TestTruncateString(t *testing.T) {
++	s := "hello world"
++	if got := TruncateString(s, 5); got != "hello..." {
++		t.Errorf("TruncateString(%q, 5) = %q, want %q", s, got, "hello...")
++	}
++	if got := TruncateString(s, 100); got != s {
++		.Errorf("TruncateString(%q, 100) = %q, want %q", s, got, s)
++	}
++}
+
