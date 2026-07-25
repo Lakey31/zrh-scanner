@@ -202,12 +202,7 @@ func (m *Manager) Save() error {
 		return err
 	}
 
-	tmpPath := m.statePath + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
-		return err
-	}
-
-	return os.Rename(tmpPath, m.statePath)
+	return os.WriteFile(m.statePath, data, 0644)
 }
 
 // autoSaveLoop periodically saves state

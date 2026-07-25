@@ -96,7 +96,7 @@ func (c *Client) Request(target models.Target, method string) (*models.ScanResul
 	}
 
 	start := time.Now()
-	err := c.client.Do(req, resp)
+	err := c.client.DoTimeout(req, resp, c.timeout)
 	result.ResponseTime = time.Since(start)
 
 	if err != nil {
@@ -177,7 +177,7 @@ func (c *Client) GetBody(target string) ([]byte, error) {
 	req.Header.SetMethod("GET")
 	req.Header.SetUserAgent(c.userAgent)
 
-	if err := c.client.Do(req, resp); err != nil {
+	if err := c.client.DoTimeout(req, resp, c.timeout); err != nil {
 		return nil, err
 	}
 
